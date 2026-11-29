@@ -36,6 +36,61 @@ impl ExrLayer {
     }
 }
 
+/// The layers a render denoiser (Open Image Denoise) can use beside the layer shown,
+/// which is the picture it denoises. Found by their names (`ExrSequence::guides`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Guides {
+    /// The surfaces' colour without light.
+    pub albedo: Option<usize>,
+    /// The surfaces' normals.
+    pub normal: Option<usize>,
+    /// The motion between frames (for a denoiser that works over time).
+    pub vector: Option<usize>,
+}
+
+/// Pass names of the albedo, the normals and the motion vectors, best first, as
+/// `pass_of` gives them: the passes renderers write for denoising (Blender's
+/// "Denoising Albedo", Arnold's "denoise_albedo"), then the plain ones (RenderMan,
+/// Karma, LuxCore: "albedo"; Corona: "CShading_Albedo"; Redshift: "DiffuseFilter";
+/// Blender: "DiffCol", "Vector"; Arnold, Karma: "N", "motionvector"; V-Ray:
+/// "velocity"). Any other name with one of the words after the list in it comes last.
+const ALBEDO_PASSES: (&[&str], &[&str]) = (&["denoisingalbedo", "denoisealbedo", "denoiseralbedo", "albedo", "cshadingalbedo", "diffusefilter", "diffcol", "diffusecolor", "basecolor"], &["albedo"]);
+const NORMAL_PASSES: (&[&str], &[&str]) = (&["denoisingnormal", "denoisenormal", "denoisernormal", "normal", "normals", "n", "nn", "shadingnormal", "avgshadingnormal", "worldnormal", "worldnormals", "bumpnormals"], &["normal"]);
+const VECTOR_PASSES: (&[&str], &[&str]) = (&["vector", "motionvector", "motionvectors", "velocity", "motion", "mv"], &["motionvector", "velocity"]);
+
+/// A layer's name in two parts: the render layer it belongs to ("ViewLayer"; "" when
+/// there is none) and the pass in lower case, letters and digits only
+/// ("denoisingalbedo").
+fn pass_of(name: &str) -> (&str, String) {
+    let (group, pass) = name.rsplit_once('.').unwrap_or(("", name));
+    (group, pass.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect())
+}
+
+/// See `ExrSequence::guides`.
+fn find_guides(layers: &[ExrLayer], shown: usize) -> Guides {
+    let Some(cur) = layers.get(shown) else { return Guides::default() };
+    let (group, _) = pass_of(&cur.name);
+    // A guide is another layer of the same render layer (of any, when the layer shown
+    // is the file's plain R, G, B) with `min` channels of its own.
+    let best = |(names, words): (&[&str], &[&str]), min: usize| {
+        layers
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| *i != shown && !l.depth && l.map[0] != l.map[1] && l.map[..min].iter().all(|c| c.is_some()))
+            .filter_map(|(i, l)| {
+                let (g, p) = pass_of(&l.name);
+                if g != group && !group.is_empty() {
+                    return None;
+                }
+                let rank = names.iter().position(|n| *n == p).or_else(|| words.iter().any(|w| p.contains(w)).then_some(names.len()))?;
+                Some(((g != group, rank), i))
+            })
+            .min()
+            .map(|(_, i)| i)
+    };
+    Guides { albedo: best(ALBEDO_PASSES, 3), normal: best(NORMAL_PASSES, 3), vector: best(VECTOR_PASSES, 2) }
+}
+
 /// A sequence of EXR files (or one file).
 #[derive(Clone, Debug)]
 pub struct ExrSequence {
@@ -180,9 +235,23 @@ impl ExrSequence {
         self.layers.iter().position(|l| l.name == name)
     }
 
-    /// File `i`'s layer `layer` as half-float RGBA (alpha 1 when the layer has none),
-    /// colour un-premultiplied (EXR stores it premultiplied).
-    pub fn decode(&self, i: usize, layer: usize) -> Result<Vec<f16>> {
+    /// The layers a render denoiser can use beside layer `shown`, the picture it
+    /// denoises: albedo, normals, motion vectors. Found by name among the layers of the
+    /// same render layer.
+    pub fn guides(&self, shown: usize) -> Guides {
+        find_guides(&self.layers, shown)
+    }
+
+    /// File `i`'s layer `layer` as it is stored: R, G, B per pixel, 32-bit float (a
+    /// guide for a render denoiser: albedo, normals).
+    pub fn decode_rgb(&self, i: usize, layer: usize) -> Result<Vec<f32>> {
+        let px = self.read(i, layer)?;
+        Ok(px.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).map(|v| if v.is_finite() { v } else { 0.0 }).collect())
+    }
+
+    /// File `i`'s layer `layer` as stored, R, G, B, A per pixel over the display window
+    /// (alpha 1 when the layer has none; 0 outside the data window).
+    fn read(&self, i: usize, layer: usize) -> Result<Vec<f32>> {
         let l = &self.layers[layer];
         let path = &self.files[i];
         let (w, h) = (self.width as usize, self.height as usize);
@@ -239,6 +308,15 @@ impl ExrSequence {
                 }
                 Ok(())
             })?;
+        Ok(px)
+    }
+
+    /// File `i`'s layer `layer` as half-float RGBA (alpha 1 when the layer has none),
+    /// colour un-premultiplied (EXR stores it premultiplied).
+    pub fn decode(&self, i: usize, layer: usize) -> Result<Vec<f16>> {
+        let l = &self.layers[layer];
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut px = self.read(i, layer)?;
         // Depth: near..far of the first frame read to 0..1 (the background, at 1e10 in
         // Blender's files, beyond far: white).
         if l.depth {
@@ -286,3 +364,51 @@ impl ExrSequence {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Layers as `scan` makes them: "name" has colour or X, Y, Z channels, "name:1" one
+    /// channel.
+    fn layers(names: &[&str]) -> Vec<ExrLayer> {
+        names
+            .iter()
+            .map(|n| {
+                let (name, one) = n.strip_suffix(":1").map_or((*n, false), |s| (s, true));
+                let map = if one { [Some(0), Some(0), Some(0), None] } else { [Some(0), Some(1), Some(2), None] };
+                ExrLayer { name: name.into(), channels: String::new(), part: 0, map, depth: false }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn guides_by_name() {
+        let g = |albedo, normal, vector| Guides { albedo, normal, vector };
+        // Blender with denoising data: its own passes before the plain ones. The noisy
+        // picture is no guide: what is denoised is the layer shown.
+        let l = layers(&["ViewLayer.Combined", "ViewLayer.Depth:1", "ViewLayer.Normal", "ViewLayer.DiffCol", "ViewLayer.Denoising Normal", "ViewLayer.Denoising Albedo", "ViewLayer.Denoising Depth:1", "ViewLayer.Noisy Image", "ViewLayer.Vector"]);
+        assert_eq!(find_guides(&l, 0), g(Some(5), Some(4), Some(8)));
+        assert_eq!(find_guides(&l, 7), g(Some(5), Some(4), Some(8)));
+        // A guide is never the layer shown.
+        assert_eq!(find_guides(&l, 5), g(Some(3), Some(4), Some(8)));
+        // The sample in footage/exr: nothing to use.
+        let l = layers(&["ViewLayer.Combined", "ViewLayer.Depth:1", "ViewLayer.Noisy Image"]);
+        assert_eq!(find_guides(&l, 0), Guides::default());
+        // Two render layers: only the shown one's passes.
+        let l = layers(&["Fg.Combined", "Fg.Denoising Albedo", "Bg.Combined", "Bg.Denoising Albedo", "Bg.Normal", "Bg.Vector"]);
+        assert_eq!(find_guides(&l, 0), g(Some(1), None, None));
+        assert_eq!(find_guides(&l, 2), g(Some(3), Some(4), Some(5)));
+        // Other renderers: plain R, G, B with named passes (Arnold, RenderMan, Karma,
+        // Corona, Redshift, V-Ray); a one-channel pass is no guide.
+        let l = layers(&["", "N", "P", "denoise_albedo", "albedo", "Z:1", "motionvector"]);
+        assert_eq!(find_guides(&l, 0), g(Some(3), Some(1), Some(6)));
+        let l = layers(&["", "CShading_Albedo", "CGeometry_NormalsShading", "velocity"]);
+        assert_eq!(find_guides(&l, 0), g(Some(1), Some(2), Some(3)));
+        let l = layers(&["", "DiffuseFilter", "BumpNormals", "normal:1", "MotionVectors"]);
+        assert_eq!(find_guides(&l, 0), g(Some(1), Some(2), Some(4)));
+        // Nothing to find.
+        let l = layers(&["", "specular", "emission"]);
+        assert_eq!(find_guides(&l, 0), Guides::default());
+    }
+}
