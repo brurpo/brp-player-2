@@ -530,7 +530,8 @@ def _encode(r, v, codec):
     if codec == "dvvideo":
         PW, PH = 720, 576
         if W > PW or H > PH:
-            return _encode(r, v, "mpeg2video")
+            out, s = _encode(r, v, "mpeg2video")
+            return out, f"{s} (fallback: dvvideo size)"
     else:
         m = 16 if codec in ("libsvtav1", "mjpeg", "dnxhd") else 2
         PW, PH = max(64, -(-W // m) * m), max(64, -(-H // m) * m)

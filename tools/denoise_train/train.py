@@ -30,8 +30,9 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataset import DataConfig
-from loader import BatchLoader, val_batches
-from gpu_degrade import Feeder, GpuDegrader, prepare_val
+from loader import BatchLoader
+from gpu_degrade import Feeder, GpuDegrader
+from val_set import frozen_val_set, same_as_before
 from model import StableDenoiser, build_model, load_matching
 
 M1, M2, C1, C2, C3 = 0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875
@@ -550,6 +551,113 @@ def coarse_loss(a, b):
     return sum(torch.sqrt(F.avg_pool2d(d, k) ** 2 + 1e-8).mean() for k in (8, 32))
 
 
+def edge_near(c, thr=0.05, size=13):
+    """Where the clean picture has a strong edge nearby: a luma step above `thr` (PQ)
+    within size // 2 px. (N, 3, H, W) -> (N, 1, H, W) of 0 and 1. Sharpening halos live
+    here; the rest is where texture is."""
+    y = (0.299 * c[:, 0:1] + 0.587 * c[:, 1:2] + 0.114 * c[:, 2:3]).detach()
+    g = torch.zeros_like(y)
+    g[..., :, 1:] = (y[..., :, 1:] - y[..., :, :-1]).abs()
+    g[..., 1:, :] = torch.maximum(g[..., 1:, :], (y[..., 1:, :] - y[..., :-1, :]).abs())
+    return F.max_pool2d((g > thr).float(), size, 1, size // 2)
+
+
+def halo_loss(o, c, near, soft=0.0):
+    """Sharpening halos: how far the output goes above the clean picture's local maximum
+    or under its local minimum (5x5), over the pixels near strong edges. Texture inside
+    the clean picture's own range costs nothing here, an overshoot beside an edge does.
+    soft (--halo-blur, px): the test is made on the band between `soft` and 4 x `soft`
+    px of both pictures (1.5: rims 2 to 6 px wide). Without it the loss also costs
+    texture (tvh3_hyb: kept 0.61 -> 0.46): fine detail that is a little off or too
+    strong leaves the clean range too, and the safe answer is to flatten it. A halo is a
+    rim of 2 px and more and is in that band; texture finer than `soft` is not, and
+    neither is a smooth error of level (the pictures only blurred, tried first in
+    tvh4_hyb, made this a loss on any smooth error: 1.3 levels at the start)."""
+    if soft > 0:
+        from gpu_degrade import blur
+
+        o, c = blur(o, soft) - blur(o, 4 * soft), blur(c, soft) - blur(c, 4 * soft)
+    hi, lo = F.max_pool2d(c, 5, 1, 2), -F.max_pool2d(-c, 5, 1, 2)
+    over = (o - hi).clamp_min(0) + (lo - o).clamp_min(0)
+    return (over * near).sum() / (near.sum() * o.shape[1]).clamp_min(1.0)
+
+
+def keep_loss(o, c, near, win=16, weights=None, floor=0.5 / 255):
+    """Texture kept in place, away from strong edges. In 16x16 windows, for the fine
+    (under 1.5 px) and the medium (1.5 to 3 px) luma band: the share of the clean band
+    that is in the output (covariance over the clean band's energy) should be 1. A pixel
+    loss under noise gives the texture back shrunk (the mean of what it could be); the
+    energy losses ask for its amount anywhere, which a halo also supplies. This asks for
+    the clean texture itself at its full strength, and nothing where the clean picture
+    has none (windows count by their clean band energy against `floor`, PQ rms).
+    weights: per sample (see energy_weights)."""
+    from gpu_degrade import blur
+
+    # The medium band of an edge (or of a halo) reaches about 9 px: a wider margin for it.
+    flat = 1.0 - near
+    flat2 = 1.0 - F.max_pool2d(near, 13, 1, 6)
+    yo = 0.299 * o[:, 0:1] + 0.587 * o[:, 1:2] + 0.114 * o[:, 2:3]
+    yc = 0.299 * c[:, 0:1] + 0.587 * c[:, 1:2] + 0.114 * c[:, 2:3]
+    bo1, bc1 = blur(yo, 1.5), blur(yc, 1.5)
+    total = 0.0
+    for bo, bc, m in ((yo - bo1, yc - bc1, flat), (bo1 - blur(yo, 3.0), bc1 - blur(yc, 3.0), flat2)):
+        num = F.avg_pool2d(bo * bc * m, win)
+        den = F.avg_pool2d(bc * bc * m, win)
+        # per window: weight w = den / (den + floor^2), error |1 - num / den|; their
+        # product is |den - num| / (den + floor^2), which needs no division by den
+        e = (den - num).abs() / (den + floor * floor)
+        w = den / (den + floor * floor)
+        if weights is not None:
+            e, w = e * weights.view(-1, 1, 1, 1), w * weights.view(-1, 1, 1, 1)
+        total = total + e.clamp_max(4.0).sum() / w.sum().clamp_min(1.0)
+    return total / 2
+
+
+def play_score(v):
+    """The held-out scene and sequences played through, as one number (it decides
+    best_play; see train): None without them."""
+    if v.get("play16") is None:
+        return None
+    s = v["play16"] + v["play64"] + v["play16s"] + 10 * (v["play_word"] + v["play_word_s"]) + 4 * min(v.get("still_last", 0.0) - v.get("still_first", 0.0), 0.0)
+    # ... and the external dataset's held-out sequences played through (play_nb).
+    return s + v.get("play_nb4", 0.0) + v.get("play_nb16", 0.0) + 4 * min(v.get("play_nb_drift", 0.0), 0.0)
+
+
+def earlier_best(run_dir, ck=None):
+    """(best, best_play) of a run being resumed: the checkpoint's, or better ones in its
+    val.jsonl, so that a restart never replaces a better best.pt / best_play.pt. The log
+    counts only where that file is still there."""
+    best, play = (ck or {}).get("best", -1.0), (ck or {}).get("best_play", -1e9)
+    p = os.path.join(run_dir, "val.jsonl")
+    rows = [json.loads(l) for l in open(p) if l.strip()] if os.path.exists(p) else []
+    rows = [r for r in rows if r.get("step", 0) > 0]  # --val-first saves nothing
+    has = lambda n: os.path.exists(os.path.join(run_dir, "ckpt", n + ".pt"))
+    if has("best"):
+        best = max([best] + [r["psnr"] for r in rows if r.get("psnr") is not None and math.isfinite(r["psnr"])])
+    if has("best_play"):
+        play = max([play] + [s for s in map(play_score, rows) if s is not None and math.isfinite(s)])
+    return best, play
+
+
+def start_ema(ema, model, n_averaged, fresh):
+    """The EMA of a run started from a checkpoint's weights (--init-weights). AveragedModel
+    copies the model over the EMA at its first update while n_averaged is 0, which threw
+    the loaded EMA away. `fresh` False (every weight came from the checkpoint): it goes on
+    from the loaded EMA, its count with it. True (new, skipped or zeroed parts): started
+    again from the model's weights, with the warm-up, so new parts are not held back by
+    the long average."""
+    if fresh or n_averaged < 1:
+        with torch.no_grad():
+            for e, p in zip(ema.module.parameters(), model.parameters()):
+                e.copy_(p)
+            for e, b in zip(ema.module.buffers(), model.buffers()):
+                e.copy_(b)
+        ema.n_averaged.fill_(0)
+        return "started again from the model's weights"
+    ema.n_averaged.fill_(int(n_averaged))
+    return f"continued (after {int(n_averaged)} updates)"
+
+
 class Run:
     def __init__(self, a):
         self.a = a
@@ -563,7 +671,10 @@ class Run:
         p = os.path.join(self.dir, "config.json")
         if os.path.exists(p) and a.resume:
             old = json.load(open(p))
-            diff = {k: (old.get(k), v) for k, v in self.cfg.items() if old.get(k) != v}
+            # As JSON keeps it (a tuple comes back as a list): otherwise every run with
+            # --energy-psnr could only resume with --force, which accepts any difference.
+            new = json.loads(json.dumps(self.cfg))
+            diff = {k: (old.get(k), v) for k, v in new.items() if old.get(k) != v}
             if diff and not a.force:
                 sys.exit(f"config differs from the run's ({diff}); use --force to accept")
         json.dump(self.cfg, open(p, "w"), indent=1)
@@ -888,7 +999,7 @@ def validate(model, val_batches, device, run, step):
         if len(rows) < 6:
             for j in range(min(6 - len(rows), cur.shape[0])):
                 rows.append(torch.cat([cur[j], out[j].clamp(0, 1), clean[j]], 2))
-    rec = {"step": step, "time": time.time()}
+    rec = {"step": step, "time": time.time(), "val_set": getattr(run, "val_set", None)}
     if STAGE == "recurrent":
         rec.update(play_scene(model, device, teacher=TEACHER))
         rec.update(play_nb(model, device, teacher=TEACHER))
@@ -1016,6 +1127,10 @@ def main():
     ap.add_argument("--grad-weight", type=float, default=0.0, help="edge (gradient) loss")
     ap.add_argument("--warp", default="bilinear", choices=["bilinear", "bicubic"], help="how neighbours are moved onto the frame")
     ap.add_argument("--detail-weight", type=float, default=0.0, help="detail-energy loss (keeps texture)")
+    ap.add_argument("--halo-blur", type=float, default=0.0, help="--halo-weight: the test is made on the band between this many px and four times as many, so that fine texture and smooth level errors cost nothing and only rims do (train.halo_loss)")
+    ap.add_argument("--grad-ckpt", type=int, default=None, help="quality networks (--arch): the block stacks of the levels from this one on (0: all) are computed again in the backward pass: less memory, more time (model.UNet2.ckpt_from)")
+    ap.add_argument("--keep-weight", type=float, default=0.0, help="recurrent stage: texture kept in place away from strong edges (train.keep_loss): the clean picture's fine and medium band should be in the output at full strength")
+    ap.add_argument("--halo-weight", type=float, default=0.0, help="recurrent stage: output beyond the clean picture's local range near strong edges (train.halo_loss): sharpening halos")
     ap.add_argument("--real-map-scale", type=float, default=1.0, help="scale of the estimated noise map in the real-footage check (4.45 for a model trained on the true map)")
     ap.add_argument("--stage", default="window", choices=["window", "recurrent"], help="window: one frame and its neighbours; recurrent: whole clips, output fed back, stability loss")
     ap.add_argument("--stab-weight", type=float, default=1.0, help="stage 2: flicker (stability) loss")
@@ -1036,6 +1151,7 @@ def main():
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--val-every", type=int, default=2000)
     ap.add_argument("--val-size", type=int, default=128)
+    ap.add_argument("--val-set", default="v1", help="name of the frozen validation set in <data>/val_sets (made once, then only read; see val_set.py)")
     ap.add_argument("--ckpt-min", type=float, default=15)
     ap.add_argument("--low-priority", action="store_true", help="lower process priority and sleep between steps")
     a = ap.parse_args()
@@ -1078,6 +1194,8 @@ def main():
         m.dis_flow = a.dis_flow
         m.warp_mode = a.warp
         m.use_estimator = a.map == "learned"
+    if a.grad_ckpt is not None:
+        model.unet.ckpt_from = a.grad_ckpt
     if a.train_only:
         for n_, p_ in model.named_parameters():
             p_.requires_grad = n_.startswith(a.train_only + ".")
@@ -1092,6 +1210,18 @@ def main():
         load_matching(ema, keep({k: v for k, v in ck["ema"].items() if k != "n_averaged"}, "module."))
         if missing:
             print(f"new parts (not in that checkpoint): {missing}", flush=True)
+        # A network grown from that checkpoint (more blocks per level): transformer
+        # blocks that are not in it start as nothing, as residual blocks always do, so
+        # the grown network begins as the one it came from.
+        from model import TrBlock
+        newtr = [n_ for n_, b_ in model.named_modules() if isinstance(b_, TrBlock) and n_ + ".proj.weight" not in ck["model"]]
+        for mm_ in (model, ema.module):
+            for n_, b_ in mm_.named_modules():
+                if n_ in newtr:
+                    b_.proj.weight.data.zero_()
+                    b_.f2.weight.data.zero_()
+        if newtr:
+            print(f"new transformer blocks (start as nothing): {newtr}", flush=True)
         if a.init_zero:
             # Parts that start at zero (a memory written by a convolution that was never
             # trained would feed noise to the parts that read it).
@@ -1108,9 +1238,10 @@ def main():
             bad = load_matching(model, mo, "motion.")
             load_matching(ema, {"module." + k: v for k, v in mo.items()}, "module.motion.")
             print(f"motion stage from {a.init_motion} (step {cm['step']}){'; NOT matching: ' + str(bad) if bad else ''}", flush=True)
+        how = start_ema(ema, model, int(ck["ema"].get("n_averaged", 0)), bool(missing or a.init_zero or a.init_skip))
         torch.manual_seed(a.seed)
         random.seed(a.seed)
-        print(f"weights from {a.init_weights} (step {ck['step']}); new optimiser and schedule", flush=True)
+        print(f"weights from {a.init_weights} (step {ck['step']}); new optimiser and schedule; EMA {how}", flush=True)
         p = None
     elif p:
         ck = torch.load(p, map_location="cpu", weights_only=False)  # RNG states must stay on the CPU
@@ -1118,7 +1249,8 @@ def main():
         ema.load_state_dict(ck["ema"])
         opt.load_state_dict(ck["opt"])
         sched.load_state_dict(ck["sched"])
-        step, best = ck["step"], ck.get("best", -1.0) if a.resume else -1.0
+        step = ck["step"]
+        best, train.best_play = earlier_best(run.dir, ck) if a.resume else (-1.0, -1e9)
         random.setstate(ck["rng"]["py"])
         np.random.set_state(ck["rng"]["np"])
         torch.set_rng_state(ck["rng"]["torch"])
@@ -1139,7 +1271,8 @@ def main():
         dcfg.weights = {k_: (a.camera_share if k_ == "camera" else v_ / rest * (1 - a.camera_share)) for k_, v_ in dcfg.weights.items()}
     dcfg.tv_share = a.tv_share
     degr = GpuDegrader(device, compress_workers=a.compress_workers, seed=a.seed + step)
-    vb = prepare_val(degr, val_batches(vcfg, a.val_size, 16, min(a.workers, 8)), device, seed=a.seed + 12345)
+    vb, vid = frozen_val_set(vcfg, a.val_set, degr, device, min(a.workers, 8))
+    run.val_set = same_as_before(run.dir, vid, resume=a.resume, force=a.force)
     loader = BatchLoader(dcfg, "train", a.batch, a.workers, seed=a.seed + step)
     feeder = Feeder(loader, degr, device, depth=a.feed_depth)
     extra = []
@@ -1191,7 +1324,7 @@ def train(a, run, model, ema, opt, sched, loader, val_batches, device, step, bes
         print(f"adversarial loss: weight {a.gan_weight}, critic {sum(p_.numel() for p_ in gan.d.parameters()) / 1e6:.2f} M parameters, from step {gan_from}", flush=True)
 
     def state():
-        return {"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "step": step, "best": best, "config": run.cfg,
+        return {"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "step": step, "best": best, "best_play": getattr(train, "best_play", -1e9), "config": run.cfg,
                 "rng": {"py": random.getstate(), "np": np.random.get_state(), "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state()}}
 
     t_start, t_ckpt = time.time(), time.time()
@@ -1332,6 +1465,12 @@ def train(a, run, model, ema, opt, sched, loader, val_batches, device, step, bes
                         l_ = l_ + a.grad_weight * grad_loss(o2, c2)
                     if a.detail_weight > 0:
                         l_ = l_ + a.detail_weight * detail_loss(o2, c2, weights=ew)
+                    if a.keep_weight > 0 or a.halo_weight > 0:
+                        near_ = edge_near(c2)
+                        if a.keep_weight > 0:
+                            l_ = l_ + a.keep_weight * keep_loss(o2, c2, near_, weights=ew)
+                        if a.halo_weight > 0:
+                            l_ = l_ + a.halo_weight * halo_loss(o2, c2, near_, a.halo_blur)
                     if a.coarse_weight > 0:
                         l_ = l_ + a.coarse_weight * coarse_loss(o2, c2)
                     if a.flow_weight > 0:
@@ -1381,6 +1520,16 @@ def train(a, run, model, ema, opt, sched, loader, val_batches, device, step, bes
                   loss = loss + a.grad_weight * grad_loss(o2, c2)
               if a.detail_weight > 0:
                   loss = loss + a.detail_weight * detail_loss(o2, c2, weights=ew)
+              if a.keep_weight > 0 or a.halo_weight > 0:
+                  near_ = edge_near(c2)
+                  if a.keep_weight > 0:
+                      lk_ = keep_loss(o2, c2, near_, weights=ew)
+                      acc["keep"] = acc.get("keep", 0.0) + float(lk_.detach())
+                      loss = loss + a.keep_weight * lk_
+                  if a.halo_weight > 0:
+                      lh_ = halo_loss(o2, c2, near_, a.halo_blur)
+                      acc["halo"] = acc.get("halo", 0.0) + float(lh_.detach())
+                      loss = loss + a.halo_weight * lh_
               ls, flick, _ = stability(outs, c_, model.motion)
               loss = loss + a.stab_weight * ls + a.stab_coarse * stability.extra["coarse"] + a.stab_peak * stability.extra["peak"] + a.stab_fine * stability.extra["fine"]
               acc["stab_fine"] = acc.get("stab_fine", 0.0) + float(stability.extra["fine"].detach())
@@ -1479,8 +1628,16 @@ def train(a, run, model, ema, opt, sched, loader, val_batches, device, step, bes
             }
             if acc.get("stab_fine") is not None:
                 rec["stab_fine"] = acc["stab_fine"] / k * 255  # levels
+            if acc.get("keep") is not None:
+                rec["keep"] = acc["keep"] / k  # 0 = the clean texture is all there
+            if acc.get("halo") is not None:
+                rec["halo"] = acc["halo"] / k * 255  # levels
             if acc.get("gan_dr") is not None:
                 rec["gan_d_real"], rec["gan_d_fake"], rec["gan_g"] = acc["gan_dr"] / k, acc["gan_df"] / k, acc.get("gan_g", 0.0) / k
+            # Since this process started: encoders used, fallbacks, batches dropped.
+            rec["feed"] = loader.stats()
+            if a.long_feeder is not None:
+                rec["feed_long"] = a.long_feeder.stats()
             run.log("metrics.jsonl", rec)
             left = (a.steps - step) / max(rec["steps_per_s"], 1e-6)
             run.write_status(state="running", step=step, steps_per_s=rec["steps_per_s"], eta_s=left, loss=rec["loss"], psnr_gain=rec["psnr"] - rec["psnr_in"], data_wait=rec["data_wait"])
@@ -1508,15 +1665,13 @@ def train(a, run, model, ema, opt, sched, loader, val_batches, device, step, bes
             if v["psnr"] > best:
                 best = v["psnr"]
                 save_ckpt(run, state(), "best")
-            if v.get("play16") is not None:
+            ps_ = play_score(v)
+            if ps_ is not None:
                 # The held-out scene played through (play_scene) decides a second
                 # checkpoint, best_play: the three PSNRs, the faint word on both seeds
                 # (0.1 of correlation counts as 1 dB), and a penalty if a repeated
                 # frame gets worse. What 10-frame crops do not show wanders from one
                 # validation to the next; this keeps the checkpoint where it was good.
-                ps_ = v["play16"] + v["play64"] + v["play16s"] + 10 * (v["play_word"] + v["play_word_s"]) + 4 * min(v.get("still_last", 0.0) - v.get("still_first", 0.0), 0.0)
-                # ... and the external dataset's held-out sequences played through (play_nb).
-                ps_ += v.get("play_nb4", 0.0) + v.get("play_nb16", 0.0) + 4 * min(v.get("play_nb_drift", 0.0), 0.0)
                 print(f"play score {ps_:.2f} at step {step}", flush=True)
                 if ps_ > getattr(train, "best_play", -1e9):
                     train.best_play = ps_

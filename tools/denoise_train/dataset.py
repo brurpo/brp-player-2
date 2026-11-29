@@ -198,8 +198,22 @@ class Noisebase:
         n_val = max(1, len(seqs) // 16)
         held = seqs[-n_val:]
         first = [d for d in held if int(os.path.basename(d)[5:]) % 8 == 0]
-        self.seqs = (first or held) if split == "val" else seqs[:-n_val]
-        self.spare = [d for d in held if d not in (first or held)]
+        val_seqs, spare = first or held, [d for d in held if d not in (first or held)]
+        # The split, once written (val_set.py), no longer depends on which folders are
+        # here: fetching or removing sequences must not move a held-out one into training.
+        frozen = os.path.join(cfg.data, "val_sets", "noisebase_split.json")
+        if os.path.exists(frozen):
+            sp = json.load(open(frozen))
+            here = {os.path.basename(d): d for d in seqs}
+            gone = [n for n in sp["val"] if n not in here]
+            if gone:
+                raise RuntimeError(f"held-out Noisebase sequences missing: {gone} ({frozen})")
+            val_seqs, spare = [here[n] for n in sp["val"]], [here[n] for n in sp["spare"] if n in here]
+            train_seqs = [d for n, d in here.items() if n not in sp["val"] and n not in sp["spare"]]
+        else:
+            train_seqs = seqs[:-n_val]
+        self.seqs = val_seqs if split == "val" else train_seqs
+        self.spare = spare
         self.spp = {}
         # Cached means at a few sample counts (data/noisebase_bank.py): far fewer files.
         self.bank = None

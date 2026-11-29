@@ -165,5 +165,6 @@ def val_batches(cfg, n, batch=16, workers=8):
         b = {k: np.stack([x[k] for x in part]) for k in ("clean", "noisy", "flow")}
         b["kind"] = [x["kind"] for x in part]
         b["recipe"] = [x["recipe"] for x in part]
+        b["origin"] = [x["origin"] for x in part]
         out.append(b)
     return out

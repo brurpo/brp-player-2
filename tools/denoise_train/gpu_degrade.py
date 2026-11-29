@@ -15,6 +15,8 @@ holds the extra steps (compression, salt and pepper).
 Tensors are (T, 3, H, W) per sample, float32, linear light unless noted.
 """
 import math
+import re
+from collections import Counter
 
 import numpy as np
 import torch
@@ -467,6 +469,17 @@ def _compress_job(args):
     return out.astype(np.float16), label
 
 
+def codec_counts(label):
+    """(codecs used, fallbacks) in a compression label, "a q 20 gop 4 + b q 3 gop 1
+    (fallback: c Error)"; a fallback reads "c->b (Error)"."""
+    used, falls = [], []
+    for part in label.split(" + "):
+        codec = part.split(" ", 1)[0]
+        used.append(codec)
+        falls += [f"{want}->{codec} ({why})" for want, why in re.findall(r"\(fallback: (\S+) (\S+?)\)", part)]
+    return used, falls
+
+
 class GpuDegrader:
     def __init__(self, device="cuda", compress_workers=8, seed=0):
         self.device = device
@@ -476,6 +489,9 @@ class GpuDegrader:
         self.compress_workers = compress_workers
         self.gen = 0  # counts pool resets: a batch sent to an older pool is not waited for
         self.sent = 0  # clips sent to the current pool
+        # What compression really did, since this process started (the counts in
+        # degrade.FAILURES stay in the pool's processes, where nothing reads them).
+        self.codecs, self.fallbacks = Counter(), Counter()
 
     def _pool(self):
         if self.pool is None:
@@ -581,6 +597,9 @@ class GpuDegrader:
             dec = pq_eotf if hdr else srgb_eotf
             v = torch.from_numpy(out).to(self.device).float().permute(0, 3, 1, 2)
             noisy[i] = dec(v)
+            used, falls = codec_counts(label)
+            self.codecs.update(used)
+            self.fallbacks.update(falls)
             labels[i] = [l if l != "compress" else " + ".join(x.split(" q ")[0] for x in label.split(" + ")) for l in labels[i]]
         sigma = torch.stack([noise_map(c, n) for c, n in zip(job["clean"], noisy)])
         return job["clean"], noisy, sigma, labels
@@ -600,6 +619,7 @@ class Feeder:
         self.loader, self.degr, self.device, self.depth = loader, degrader, device, depth
         self.q = queue.Queue(maxsize=depth)
         self.err = None
+        self.skipped = Counter()  # batches dropped, by error
         self.stopping = False
         self.thread = threading.Thread(target=self._run, name="feeder", daemon=True)
         self.thread.start()
@@ -643,7 +663,12 @@ class Feeder:
             traceback.print_exc()
             self.err = e
 
+    def stats(self):
+        """Compression and dropped batches since the start, for the log."""
+        return {"codecs": dict(self.degr.codecs), "fallbacks": dict(self.degr.fallbacks), "skipped": dict(self.skipped)}
+
     def _skip(self, e, recipes, failures):
+        self.skipped[type(e).__name__] += 1
         import traceback
         from concurrent.futures.process import BrokenProcessPool
 
@@ -685,7 +710,7 @@ def prepare_val(degrader, batches, device, seed=12345):
             t = lambda k: torch.from_numpy(b[k]).to(device).float()
             job = degrader.start(t("clean"), t("noisy"), t("flow"), b["recipe"])
             clean, noisy, sigma, labels = degrader.finish(job)
-            out.append({"clean": clean.half().cpu(), "noisy": noisy.clamp(-65000, 65000).half().cpu(), "sigma": sigma.half().cpu(), "kind": b["kind"]})
+            out.append({"clean": clean.half().cpu(), "noisy": noisy.clamp(-65000, 65000).half().cpu(), "sigma": sigma.half().cpu(), "kind": b["kind"], "origin": b.get("origin"), "labels": labels})
     finally:
         degrader.g = g_old
     return out

@@ -18,6 +18,7 @@ One step:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 import flow_match
 
@@ -265,19 +266,30 @@ class UNet2(nn.Module):
         s.out = conv(w[0], 3 * 4)
         nn.init.zeros_(s.out.weight)
         nn.init.zeros_(s.out.bias)
+        # Training only (train.py --grad-ckpt, not a weight): the block stacks of the
+        # levels from this one on are computed again in the backward pass instead of
+        # keeping every block's activations: less memory for more time, the same numbers.
+        s.ckpt_from = None
 
     def forward(s, x, h=None):
         a = s.inp(F.pixel_unshuffle(x, 2))
         if s.state is not None:
             a = a + s.inp_h(h.to(a.dtype))
+        ck = s.ckpt_from if s.training else None
+
+        def run(stack, y, i):
+            if ck is not None and i >= ck and y.requires_grad and len(stack):
+                return torch.utils.checkpoint.checkpoint(stack, y, use_reentrant=False)
+            return stack(y)
+
         skips = []
         for i, e in enumerate(s.enc):
-            a = e(a)
+            a = run(e, a, i)
             if i < len(s.down):
                 skips.append(a)
                 a = s.down[i](a)
         for i in reversed(range(len(s.dec))):
-            a = s.dec[i](s.up[i](a) + skips[i])
+            a = run(s.dec[i], s.up[i](a) + skips[i], i)
         y = F.pixel_shuffle(s.out(a), 2)
         return (y, s.state(a).float().clamp(-1.0, 1.0)) if s.state is not None else y
 
