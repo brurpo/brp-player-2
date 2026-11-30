@@ -280,8 +280,6 @@ pub fn color_contents(ui: &mut egui::Ui, p: &mut Player, s: &mut UiState, action
         let mut on = s.ocio.enabled;
         if on_off_switch(ui, &mut on).on_hover_text(l.t("ocio_tip")).clicked() {
             s.ocio.enabled = on;
-            s.settings.ocio_enabled = on;
-            s.settings_dirty = true;
         }
         ui.label(RichText::new("OpenColorIO").strong().color(Color32::WHITE));
         ui.label(RichText::new(brp_ocio::version()).small().weak());
@@ -307,9 +305,7 @@ pub fn color_contents(ui: &mut egui::Ui, p: &mut Player, s: &mut UiState, action
                 let name = lib.custom_name.clone().unwrap_or_else(|| std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                 ui.label(RichText::new(name).color(Color32::from_gray(225))).on_hover_text(&path);
                 if ui.small_button(l.t("ocio_remove")).clicked() {
-                    s.settings.ocio_custom = None;
-                    s.settings_dirty = true;
-                    s.ocio.set_custom(None);
+                    s.pick_ocio_config(None);
                 }
             }
             None => {

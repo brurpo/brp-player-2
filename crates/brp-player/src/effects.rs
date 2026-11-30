@@ -373,9 +373,24 @@ impl Effects {
         Ok(dst)
     }
 
+    /// No effects, as for a new video (the stack there was comes back with undo). True
+    /// if there were any.
+    pub fn reset(&mut self) -> bool {
+        let any = !self.list.is_empty();
+        self.clear();
+        self.set_bypass(false);
+        any
+    }
+
     pub fn save_preset(&self, path: &Path) -> Result<()> {
-        let effects: Vec<serde_json::Value> = self
-            .list
+        let doc = serde_json::json!({ "brp_effects": 1, "effects": self.to_json() });
+        std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
+        Ok(())
+    }
+
+    /// The stack as presets and projects keep it.
+    pub fn to_json(&self) -> Vec<serde_json::Value> {
+        self.list
             .iter()
             .map(|e| {
                 let params: serde_json::Map<String, serde_json::Value> = e
@@ -396,19 +411,22 @@ impl Effects {
                     "params": params,
                 })
             })
-            .collect();
-        let doc = serde_json::json!({ "brp_effects": 1, "effects": effects });
-        std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
-        Ok(())
+            .collect()
     }
 
-    /// Load a preset. Files are found by path, or by name in the shader folders.
-    /// Unknown parameter names are ignored (shader edited since the preset was saved).
+    /// Load a preset: gives the effects that could not be loaded.
     pub fn load_preset(&mut self, path: &Path) -> Result<Vec<String>> {
         let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        Ok(self.load_json(doc["effects"].as_array().context("not a BRP effects preset")?))
+    }
+
+    /// Replace the stack with one from `to_json` (an undo step), and give the effects
+    /// that could not be loaded. Files are found by path, or by name in the shader
+    /// folders. Unknown parameter names are ignored (shader edited since it was saved).
+    pub fn load_json(&mut self, effects: &[serde_json::Value]) -> Vec<String> {
         let mut missing = Vec::new();
         let mut list = Vec::new();
-        for e in doc["effects"].as_array().context("not a BRP effects preset")? {
+        for e in effects {
             if let Some(id) = e["ai"].as_str() {
                 let Some(kind) = AiKind::from_id(id) else {
                     missing.push(id.to_string());
@@ -431,7 +449,13 @@ impl Effects {
                 missing.push(e["file"].as_str().unwrap_or("?").to_string());
                 continue;
             };
-            let file = self.file(&fpath)?;
+            let file = match self.file(&fpath) {
+                Ok(f) => f,
+                Err(err) => {
+                    missing.push(format!("{} ({err:#})", fpath.file_name().unwrap_or_default().to_string_lossy()));
+                    continue;
+                }
+            };
             let params = file
                 .params
                 .iter()
@@ -449,7 +473,7 @@ impl Effects {
         self.list = list;
         self.selected = self.list.first().map(|e| e.spec.id);
         self.dirty = true;
-        Ok(missing)
+        missing
     }
 }
 

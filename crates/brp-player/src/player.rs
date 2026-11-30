@@ -137,44 +137,52 @@ impl Player {
         self.audio = None;
         self.audio_running = false;
         match Source::open(path) {
-            Ok(src) => {
-                log::info!(
-                    "opened {} in {:?}: {} {}x{} {}",
-                    src.info.file_name,
-                    t.elapsed(),
-                    src.info.codec,
-                    src.info.width,
-                    src.info.height,
-                    src.info.pix_fmt
-                );
-                self.source = Some(src);
-                self.source_id += 1;
-                self.error = None;
-                self.current = 0;
-                self.in_point = 0;
-                self.out_point = i64::MAX;
-                self.speed = 1.0;
-                self.dir = 1;
-                self.view = View::default();
-                self.opened_at = Some(t);
-                self.first_frame_logged = false;
-                // EXR files and image sequences carry no sound.
-                if !self.source.as_ref().is_some_and(|s| s.info.container.starts_with("OpenEXR") || s.info.container == "image sequence") {
-                    self.load_audio(path);
-                }
-                // Effects depend on the source (transfer, size): re-send the chain.
-                self.fx.dirty = true;
-                self.ai.clear();
-                self.ai.set_source(self.source_id);
-                self.sub = 0;
-                self.play();
-            }
+            Ok(src) => self.install(src, t),
             Err(e) => {
                 log::error!("open {path}: {e}");
                 self.error = Some(format!("{e}"));
                 self.playing = false;
             }
         }
+    }
+
+    /// Show `src` (its opening began at `t`) and play it from the start.
+    pub fn install(&mut self, src: Source, t: Instant) {
+        self.source = None;
+        self.shown = None;
+        self.audio = None;
+        self.audio_running = false;
+        let path = src.info.path.clone();
+        log::info!(
+            "opened {} in {:?}: {} {}x{} {}",
+            src.info.file_name,
+            t.elapsed(),
+            src.info.codec,
+            src.info.width,
+            src.info.height,
+            src.info.pix_fmt
+        );
+        self.source = Some(src);
+        self.source_id += 1;
+        self.error = None;
+        self.current = 0;
+        self.in_point = 0;
+        self.out_point = i64::MAX;
+        self.speed = 1.0;
+        self.dir = 1;
+        self.view = View::default();
+        self.opened_at = Some(t);
+        self.first_frame_logged = false;
+        // EXR files and image sequences carry no sound.
+        if !self.source.as_ref().is_some_and(|s| s.info.container.starts_with("OpenEXR") || s.info.container == "image sequence") {
+            self.load_audio(&path);
+        }
+        // Effects depend on the source (transfer, size): re-send the chain.
+        self.fx.dirty = true;
+        self.ai.clear();
+        self.ai.set_source(self.source_id);
+        self.sub = 0;
+        self.play();
     }
 
     /// EXR: show layer `name` instead. The sequence opens again with it (so every

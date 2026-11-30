@@ -44,17 +44,22 @@ pub struct Settings {
     pub batch_effects: bool,
     /// Settings new batch files get.
     pub batch_defaults: Option<Value>,
-    /// OpenColorIO (DESIGN.md §7d): on or off (off unless turned on), and the defaults
-    /// the Color panel's "(Default)" choices use: entry ids ("maya:ACEScg"), a view name,
-    /// and the output as "display:<id>" or "space:<id>". None: no default (Auto).
-    pub ocio_enabled: bool,
+    /// OpenColorIO (DESIGN.md §7d): the defaults the Color panel's "(Default)" choices
+    /// use: entry ids ("maya:ACEScg"), a view name, and the output as "display:<id>" or
+    /// "space:<id>". None: no default (Auto). On or off is not kept: every video starts
+    /// with it off.
     pub ocio_input: Option<String>,
     pub ocio_display: Option<String>,
     pub ocio_view: Option<String>,
     pub ocio_output: Option<String>,
     /// A config file of the user's own (its entries say "(custom)").
     pub ocio_custom: Option<String>,
+    /// Projects opened or saved, the latest first (see `project`).
+    pub recent_projects: Vec<String>,
 }
+
+/// Projects kept in the "Recent" list.
+const RECENT_PROJECTS: usize = 10;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -76,12 +81,12 @@ impl Default for Settings {
             batch_preset: None,
             batch_effects: true,
             batch_defaults: None,
-            ocio_enabled: false,
             ocio_input: None,
             ocio_display: None,
             ocio_view: None,
             ocio_output: None,
             ocio_custom: None,
+            recent_projects: Vec::new(),
         }
     }
 }
@@ -91,7 +96,7 @@ fn path() -> PathBuf {
     base.join("BRP Player").join("settings.json")
 }
 
-fn deint_name(m: DeintMode) -> &'static str {
+pub fn deint_name(m: DeintMode) -> &'static str {
     match m {
         DeintMode::Auto => "auto",
         DeintMode::Off => "off",
@@ -101,7 +106,29 @@ fn deint_name(m: DeintMode) -> &'static str {
     }
 }
 
+/// From `deint_name` (Auto when unknown).
+pub fn deint_from_name(s: Option<&str>) -> DeintMode {
+    match s {
+        Some("off") => DeintMode::Off,
+        Some("best") => DeintMode::Best,
+        Some("nnedi") => DeintMode::Nnedi,
+        Some("bwdif") => DeintMode::Bwdif,
+        _ => DeintMode::Auto,
+    }
+}
+
 impl Settings {
+    /// Put a project at the top of the recent ones.
+    pub fn add_recent(&mut self, path: &str) {
+        self.remove_recent(path);
+        self.recent_projects.insert(0, path.to_string());
+        self.recent_projects.truncate(RECENT_PROJECTS);
+    }
+
+    pub fn remove_recent(&mut self, path: &str) {
+        self.recent_projects.retain(|p| !p.eq_ignore_ascii_case(path));
+    }
+
     pub fn load() -> Settings {
         let d = Settings::default();
         let Ok(text) = std::fs::read_to_string(path()) else { return d };
@@ -118,13 +145,7 @@ impl Settings {
                 maximized: w.get("maximized").and_then(Value::as_bool).unwrap_or(false),
             })
         });
-        let deint_mode = match s("deinterlace").as_deref() {
-            Some("off") => DeintMode::Off,
-            Some("best") => DeintMode::Best,
-            Some("nnedi") => DeintMode::Nnedi,
-            Some("bwdif") => DeintMode::Bwdif,
-            _ => DeintMode::Auto,
-        };
+        let deint_mode = deint_from_name(s("deinterlace").as_deref());
         Settings {
             lang: if s("lang").as_deref() == Some("pt") { Lang::Pt } else { Lang::En },
             gpu: s("gpu"),
@@ -144,12 +165,12 @@ impl Settings {
             batch_preset: s("batch_preset"),
             batch_effects: b("batch_effects", true),
             batch_defaults: v.get("batch_defaults").cloned().filter(|x| x.is_object()),
-            ocio_enabled: b("ocio_enabled", false),
             ocio_input: s("ocio_input"),
             ocio_display: s("ocio_display"),
             ocio_view: s("ocio_view"),
             ocio_output: s("ocio_output"),
             ocio_custom: s("ocio_custom"),
+            recent_projects: v.get("recent_projects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).take(RECENT_PROJECTS).collect(),
         }
     }
 
@@ -172,12 +193,12 @@ impl Settings {
             "batch_preset": self.batch_preset,
             "batch_effects": self.batch_effects,
             "batch_defaults": self.batch_defaults,
-            "ocio_enabled": self.ocio_enabled,
             "ocio_input": self.ocio_input,
             "ocio_display": self.ocio_display,
             "ocio_view": self.ocio_view,
             "ocio_output": self.ocio_output,
             "ocio_custom": self.ocio_custom,
+            "recent_projects": self.recent_projects,
         });
         let p = path();
         if let Some(d) = p.parent() {

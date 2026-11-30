@@ -5,6 +5,7 @@
 use crate::i18n::Lang;
 use crate::icons::{self, Icons};
 use crate::player::{DeintMode, Player};
+use crate::session::{Answer, PromptKind};
 use crate::settings::Settings;
 use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, LayerId, Layout, Margin, Order, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
 use std::time::{Duration, Instant};
@@ -51,6 +52,15 @@ pub enum Action {
     Reveal(String),
     /// Save the frame on screen as a picture (asks where).
     SaveFrame,
+    /// Projects (see `session`): a file named (a recent one), one picked; save, save as;
+    /// another video under the project's settings.
+    OpenPath(String),
+    OpenProject,
+    SaveProject,
+    SaveProjectAs,
+    ProjectVideo,
+    /// The question shown (`UiState::prompt`) was answered.
+    Prompt(Answer),
     /// An update was installed: start the new version and close this one.
     RestartForUpdate,
 }
@@ -165,6 +175,18 @@ pub struct UiState {
     pub test_dropped: bool,
     pub test_layer_done: bool,
     pub test_dumped: bool,
+    pub test_saved: bool,
+    /// The project open, and the video (as last opened: another one starts afresh).
+    pub project: Option<crate::session::OpenProject>,
+    pub media_path: Option<String>,
+    /// The user's own choices while a project's stand in for them.
+    pub base: Option<crate::session::Base>,
+    /// A question or message over the window.
+    pub prompt: Option<crate::session::Prompt>,
+    /// The project's OCIO choices are still to be checked (once the configs load).
+    pub ocio_check: bool,
+    /// This window changed the recent projects.
+    pub recent_changed: bool,
     pub icons: Icons,
 }
 
@@ -210,6 +232,13 @@ impl UiState {
             test_dropped: false,
             test_layer_done: false,
             test_dumped: false,
+            test_saved: false,
+            project: None,
+            media_path: None,
+            base: None,
+            prompt: None,
+            ocio_check: false,
+            recent_changed: false,
         };
         s.export.load(&s.settings);
         s
@@ -268,6 +297,16 @@ impl UiState {
     pub fn toggle(&mut self, k: PopupKind) {
         let on = !self.shown(k);
         self.set_shown(k, on);
+    }
+
+    /// The user loads (or removes) an OCIO config of their own: kept in Settings.
+    pub fn pick_ocio_config(&mut self, path: Option<String>) {
+        self.ocio.set_custom(path.as_ref().map(std::path::PathBuf::from));
+        if let Some(b) = &mut self.base {
+            b.ocio_custom.clone_from(&path);
+        }
+        self.settings.ocio_custom = path;
+        self.settings_dirty = true;
     }
 
     /// A short message over the picture.
@@ -826,7 +865,7 @@ pub fn draw(root: &mut egui::Ui, p: &mut Player, s: &mut UiState) -> Vec<Action>
         s.last_pointer = pointer;
     }
     let idle = s.last_activity.elapsed() > HIDE_AFTER;
-    let show_controls = !overlay || !(p.playing && idle) || p.source.is_none() || s.tl.drag.is_some();
+    let show_controls = !overlay || !(p.playing && idle) || p.source.is_none() || s.tl.drag.is_some() || s.prompt.is_some();
     let fade = ctx.animate_bool_with_time(Id::new("controls"), show_controls, 0.22);
     ctx.set_cursor_icon(if show_controls { egui::CursorIcon::Default } else { egui::CursorIcon::None });
 
@@ -883,12 +922,13 @@ pub fn draw(root: &mut egui::Ui, p: &mut Player, s: &mut UiState) -> Vec<Action>
                         }
                         None => paint_logo(ui.painter(), r.center()),
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
+                    projects_button(ui, p, s, &mut actions);
                     let title = p.source.as_ref().map(|s| s.info.file_name.clone()).unwrap_or_else(|| "BRP Player".into());
                     ui.label(RichText::new(title).strong().size(13.5).color(Color32::from_gray(238)));
                     ui.add_space(6.0);
                     // Chips only where they fit before the buttons on the right.
-                    let room = (ui.available_width() - if overlay { 270.0 } else { 370.0 }).max(0.0);
+                    let room = (ui.available_width() - if overlay { 330.0 } else { 420.0 }).max(0.0);
                     ui.horizontal(|ui| {
                         ui.set_max_width(room);
                         footage_chips(ui, p, s, &mut actions);
@@ -1005,6 +1045,7 @@ pub fn draw(root: &mut egui::Ui, p: &mut Player, s: &mut UiState) -> Vec<Action>
                 if ui.button(l.t("open")).clicked() {
                     actions.push(Action::Open);
                 }
+                ui.menu_button(l.t("projects"), |ui| projects_menu(ui, p, s, &mut actions));
             });
             return;
         }
@@ -1040,6 +1081,7 @@ pub fn draw(root: &mut egui::Ui, p: &mut Player, s: &mut UiState) -> Vec<Action>
     });
 
     toast(ctx, s);
+    prompt(ctx, s, &mut actions);
     update_banner(ctx, s, &mut actions);
 
     // Popups inside this window (only when they could not get windows of their own).
@@ -1201,7 +1243,7 @@ fn toast(ctx: &egui::Context, s: &mut UiState) {
 }
 
 fn keyboard(ctx: &egui::Context, p: &mut Player, s: &mut UiState, actions: &mut Vec<Action>) {
-    if ctx.egui_wants_keyboard_input() {
+    if ctx.egui_wants_keyboard_input() || s.prompt.is_some() {
         return;
     }
     let l = s.lang;
@@ -1212,8 +1254,13 @@ fn keyboard(ctx: &egui::Context, p: &mut Player, s: &mut UiState, actions: &mut 
             p.fx.undo();
         }
         // The frame on screen: Ctrl+S saves it, Ctrl+C copies it.
+        // With Shift, the project: save, open.
         if i.modifiers.command && i.key_pressed(Key::S) {
-            actions.push(Action::SaveFrame);
+            if !i.modifiers.shift {
+                actions.push(Action::SaveFrame);
+            } else if p.source.is_some() {
+                actions.push(Action::SaveProject);
+            }
         }
         if i.modifiers.command && (i.key_pressed(Key::C) || i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             copy_frame = true;
@@ -1253,7 +1300,7 @@ fn keyboard(ctx: &egui::Context, p: &mut Player, s: &mut UiState, actions: &mut 
             msg = Some(format!("{}  {}", l.t("toast_out"), fmt_pos(p, s, p.out_of(p.out_frame()))));
         }
         if i.key_pressed(Key::O) && i.modifiers.command {
-            actions.push(Action::Open);
+            actions.push(if i.modifiers.shift { Action::OpenProject } else { Action::Open });
         }
         if i.key_pressed(Key::M) {
             p.set_muted(!p.muted);
@@ -1313,6 +1360,106 @@ fn keyboard(ctx: &egui::Context, p: &mut Player, s: &mut UiState, actions: &mut 
     }
 }
 
+/// Projects in the title bar (the clapperboard), marked when the project has changes to
+/// save, and its menu.
+fn projects_button(ui: &mut egui::Ui, p: &Player, s: &UiState, actions: &mut Vec<Action>) {
+    let l = s.lang;
+    let tip = match &s.project {
+        Some(p) => format!("{}{}\n{}", p.name(), if p.modified { format!(" · {}", l.t("proj_modified")) } else { String::new() }, p.path.display()),
+        None => l.t("projects_tip").to_string(),
+    };
+    let resp = icon_button(ui, &s.icons, "comp", &tip, s.project.is_some());
+    if s.project.as_ref().is_some_and(|p| p.modified) {
+        ui.painter().circle_filled(resp.rect.center() + vec2(9.0, -8.0), 3.0, HANDLE);
+    }
+    egui::Popup::menu(&resp).show(|ui| projects_menu(ui, p, s, actions));
+}
+
+fn projects_menu(ui: &mut egui::Ui, p: &Player, s: &UiState, actions: &mut Vec<Action>) {
+    let l = s.lang;
+    ui.set_min_width(250.0);
+    if let Some(o) = &s.project {
+        ui.label(RichText::new(shorten(&o.name(), 40)).strong().color(Color32::WHITE)).on_hover_text(o.path.display().to_string());
+        if o.modified {
+            ui.label(RichText::new(l.t("proj_modified")).small().color(HANDLE));
+        }
+        ui.separator();
+    }
+    fn item(ui: &mut egui::Ui, actions: &mut Vec<Action>, on: bool, text: &str, key: &str, a: Action) {
+        if ui.add_enabled(on, egui::Button::new(text).shortcut_text(key)).clicked() {
+            actions.push(a);
+            ui.close();
+        }
+    }
+    let video = p.source.is_some();
+    item(ui, actions, true, l.t("proj_open"), "Ctrl+Shift+O", Action::OpenProject);
+    ui.add_enabled_ui(!s.settings.recent_projects.is_empty(), |ui| {
+        ui.menu_button(l.t("proj_recent"), |ui| {
+            ui.set_min_width(220.0);
+            for r in &s.settings.recent_projects {
+                let path = std::path::Path::new(r);
+                let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
+                if ui.button(shorten(&name, 48)).on_hover_text(r).clicked() {
+                    actions.push(Action::OpenPath(r.clone()));
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.separator();
+    item(ui, actions, video, l.t("proj_save"), "Ctrl+Shift+S", Action::SaveProject);
+    item(ui, actions, video, l.t("proj_save_as"), "", Action::SaveProjectAs);
+    if let Some(o) = &s.project {
+        ui.separator();
+        item(ui, actions, video, l.t("proj_video"), "", Action::ProjectVideo);
+        item(ui, actions, true, l.t("proj_reveal"), "", Action::Reveal(o.path.to_string_lossy().into_owned()));
+    }
+}
+
+/// A question or message, drawn over the window, which waits for it.
+fn prompt(ctx: &egui::Context, s: &UiState, actions: &mut Vec<Action>) {
+    let Some(p) = &s.prompt else { return };
+    let l = s.lang;
+    let buttons: &[(&str, Answer)] = match &p.kind {
+        PromptKind::Notice => &[("proj_ok", Answer::Cancel)],
+        PromptKind::Unsaved(_) => &[("proj_save_yes", Answer::Yes), ("proj_save_no", Answer::No), ("proj_cancel", Answer::Cancel)],
+        PromptKind::Relink(..) => &[("proj_locate", Answer::Yes), ("proj_cancel", Answer::Cancel)],
+    };
+    let frame = Frame::new()
+        .fill(Color32::from_rgb(20, 22, 30))
+        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(18));
+    egui::Modal::new(Id::new("prompt")).frame(frame).backdrop_color(Color32::from_black_alpha(140)).show(ctx, |ui| {
+        ui.set_width(420.0_f32.min(ctx.content_rect().width() - 60.0));
+        ui.label(RichText::new(&p.title).strong().size(15.0).color(Color32::WHITE));
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 180.0).clamp(80.0, 320.0)).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(&p.text).color(Color32::from_gray(205))).wrap());
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            for (i, (key, a)) in buttons.iter().enumerate() {
+                let mut b = egui::Button::new(RichText::new(l.t(key)).color(Color32::WHITE));
+                b = b.fill(if i == 0 { ACCENT.gamma_multiply(0.55) } else { Color32::from_white_alpha(24) });
+                if ui.add(b).clicked() {
+                    actions.push(Action::Prompt(*a));
+                }
+            }
+        });
+    });
+    // Escape cancels, Enter takes the first button. A click outside does nothing.
+    let (esc, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+    if actions.iter().any(|a| matches!(a, Action::Prompt(_))) {
+        return;
+    }
+    if esc {
+        actions.push(Action::Prompt(Answer::Cancel));
+    } else if enter {
+        actions.push(Action::Prompt(buttons[0].1));
+    }
+}
+
 /// The picture's right-click menu: playback, the frame on screen (save, copy), the
 /// view, effects and the panels.
 fn viewer_menu(resp: &egui::Response, p: &mut Player, s: &mut UiState, actions: &mut Vec<Action>) {
@@ -1365,6 +1512,7 @@ fn viewer_menu(resp: &egui::Response, p: &mut Player, s: &mut UiState, actions: 
             actions.push(Action::Open);
             ui.close();
         }
+        ui.menu_button(l.t("projects"), |ui| projects_menu(ui, p, s, actions));
     });
 }
 

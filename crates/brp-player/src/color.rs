@@ -42,6 +42,18 @@ pub struct Ocio {
     pub error: Option<String>,
 }
 
+/// The Color panel as a project keeps it: ids as in Settings (None: Auto), and the
+/// config of one's own the choices need.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OcioState {
+    pub enabled: bool,
+    pub input: Option<String>,
+    pub display: Option<String>,
+    pub view: Option<String>,
+    pub output: Option<String>,
+    pub config: Option<String>,
+}
+
 /// Settings' default for an output: "display:<entry id>" or "space:<entry id>".
 pub fn output_id(t: &OutputTarget) -> String {
     match t {
@@ -81,10 +93,10 @@ pub fn config_dir() -> std::path::PathBuf {
 }
 
 impl Ocio {
-    /// From the settings: on or off, each choice Default when a default is set.
+    /// Off, each choice Default when the settings have a default for it.
     pub fn new(s: &crate::settings::Settings) -> Ocio {
         Ocio {
-            enabled: s.ocio_enabled,
+            enabled: false,
             input: if s.ocio_input.is_some() { Pick::Default } else { Pick::Auto },
             display: if s.ocio_display.is_some() { Pick::Default } else { Pick::Auto },
             view: if s.ocio_view.is_some() { Pick::Default } else { Pick::Auto },
@@ -96,6 +108,82 @@ impl Ocio {
             building: None,
             error: None,
         }
+    }
+
+    /// Back to what `new` gives (a new video): the configs loaded stay. True if it was
+    /// on.
+    pub fn reset(&mut self, s: &crate::settings::Settings) -> bool {
+        let on = self.enabled;
+        let d = Ocio::new(s);
+        (self.enabled, self.input, self.display, self.view, self.output, self.error) = (false, d.input, d.display, d.view, d.output, None);
+        on
+    }
+
+    /// The choices as a project keeps them: ids, None for Auto. "(Default)" is kept as
+    /// what it stands for now, so the project looks the same where (or when) the
+    /// defaults are others.
+    pub fn state(&self, s: &crate::settings::Settings) -> OcioState {
+        fn id<T>(p: &Pick<T>, default: &Option<String>, f: impl Fn(&T) -> String) -> Option<String> {
+            match p {
+                Pick::Auto => None,
+                Pick::Default => default.clone(),
+                Pick::Manual(v) => Some(f(v)),
+            }
+        }
+        let mut o = OcioState {
+            enabled: self.enabled,
+            input: id(&self.input, &s.ocio_input, Entry::id),
+            display: id(&self.display, &s.ocio_display, Entry::id),
+            view: id(&self.view, &s.ocio_view, String::clone),
+            output: id(&self.output, &s.ocio_output, output_id),
+            config: None,
+        };
+        // A config of one's own only when a choice comes from it.
+        let custom = |x: &Option<String>| x.as_deref().is_some_and(|x| x.starts_with("custom:") || x.split_once(':').is_some_and(|(_, e)| e.starts_with("custom:")));
+        if [&o.input, &o.display, &o.output].into_iter().any(custom) {
+            o.config = s.ocio_custom.clone();
+        }
+        o
+    }
+
+    /// Set the choices from a project's (`state`). An id that cannot be read: Auto.
+    pub fn restore(&mut self, o: &OcioState) {
+        fn pick<T>(x: &Option<String>, f: impl Fn(&str) -> Option<T>) -> Pick<T> {
+            x.as_deref().and_then(f).map_or(Pick::Auto, Pick::Manual)
+        }
+        self.enabled = o.enabled;
+        self.input = pick(&o.input, Entry::from_id);
+        self.display = pick(&o.display, Entry::from_id);
+        self.view = pick(&o.view, |v| Some(v.to_string()));
+        self.output = pick(&o.output, output_from_id);
+        self.error = None;
+    }
+
+    /// Choices the loaded configs do not have (they fall back to Auto).
+    pub fn missing(&self, lib: &Library) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Pick::Manual(e) = &self.input {
+            if !lib.has_space(e) {
+                v.push(e.label());
+            }
+        }
+        if let Pick::Manual(e) = &self.display {
+            match &self.view {
+                _ if !lib.has_display(e) => v.push(e.label()),
+                Pick::Manual(n) if !lib.views(e).contains(n) => v.push(format!("{} / {n}", e.label())),
+                _ => {}
+            }
+        }
+        if let Pick::Manual(t) = &self.output {
+            match t {
+                OutputTarget::Display(e) if !lib.has_display(e) => v.push(e.label()),
+                OutputTarget::DisplayView(e, n) if !lib.views(e).contains(n) => v.push(format!("{} / {n}", e.label())),
+                OutputTarget::Space(e) if !lib.has_space(e) => v.push(e.label()),
+                _ => {}
+            }
+        }
+        v.dedup();
+        v
     }
 
     /// The configs, once loaded (loading starts on the first call).

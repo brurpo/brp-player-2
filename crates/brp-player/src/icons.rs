@@ -15,7 +15,7 @@ macro_rules! icons {
 const ICONS: &[(&str, &[u8])] = icons![
     "play", "pause", "step_back", "step_foward", "toStart", "toEnd", "repeat_icon", "clear",
     "originalSize", "restoreZoom", "fullscreen_icon", "folder_expanded", "config", "video",
-    "fx_enabled", "audio", "muted",
+    "fx_enabled", "audio", "muted", "comp",
 ];
 
 pub const APP_ICON: &[u8] = include_bytes!("../assets/icons/app_icon.png");

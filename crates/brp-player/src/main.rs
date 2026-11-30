@@ -13,6 +13,8 @@ mod instance;
 mod logfile;
 mod player;
 mod popup;
+mod project;
+mod session;
 mod settings;
 mod ui;
 mod update;
@@ -47,6 +49,10 @@ enum UserEvent {
 struct Win {
     /// Closed from the custom title bar: the app drops it after this event.
     close: bool,
+    /// Closing was asked about (an unsaved project) or needs no question.
+    close_confirmed: bool,
+    /// To open once the first picture is shown.
+    pending: Option<session::Pending>,
     /// Was maximised before fullscreen (restored after).
     was_maximized: bool,
     window: Arc<Window>,
@@ -81,6 +87,8 @@ struct App {
     settings: settings::Settings,
     /// Settings changed and not written yet (written a second later, or on exit).
     settings_pending: Option<Instant>,
+    /// `--restore=<file>`: what was open before a restart.
+    restore: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -144,11 +152,17 @@ impl App {
         player.deint_mode = self.settings.deint_mode;
         player.field_rate = self.settings.field_rate;
         // --fx=A.glsl,ai:upscale:Model=1,B.glsl:Strength=0.5 : start with this stack (shader
-        // files from the library, AI effects as ai:<name>; parameters after colons).
-        if let Some(list) = std::env::args().find_map(|a| a.strip_prefix("--fx=").map(str::to_string)) {
+        // files from the library, AI effects as ai:<name>; parameters after colons). The
+        // first window only: videos opened later start without effects.
+        let first = self.wins.is_empty();
+        if let Some(list) = std::env::args().filter(|_| first).find_map(|a| a.strip_prefix("--fx=").map(str::to_string)) {
             player.fx.add_from_arg(&list);
         }
-        if let Some(f) = file {
+        // A project (or the state from before a restart) opens once the window is up.
+        let mut pending = self.restore.take().map(session::Pending::Restore);
+        if let Some(f) = file.as_ref().filter(|f| project::is_project(f)) {
+            pending = Some(session::Pending::Project(f.clone()));
+        } else if let Some(f) = file {
             player.open(&f);
             if let Some(m) = std::env::args().find_map(|a| a.strip_prefix("--deint=").map(str::to_string)) {
                 player.deint_mode = match m.as_str() {
@@ -186,6 +200,7 @@ impl App {
             Some(8192),
         );
         let mut ui = UiState::new(renderer.gpu_name().to_string(), &egui_ctx, self.settings.clone());
+        ui.media_path = player.source.as_ref().map(|s| s.info.path.clone());
         // Parts this GPU's driver could not build: the player runs without them.
         let missing = renderer.unavailable();
         if !missing.is_empty() {
@@ -248,7 +263,7 @@ impl App {
         let id = window.id();
         self.wins.insert(
             id,
-            Win { close: false, was_maximized: false, window, popups: Vec::new(), renderer: Some(renderer), egui_ctx, egui_state, player, ui, needs_tick: true, repaint_at: None, presented_once: false, stats: (Instant::now(), 0, 0, (-1, 0)) },
+            Win { close: false, close_confirmed: false, pending, was_maximized: false, window, popups: Vec::new(), renderer: Some(renderer), egui_ctx, egui_state, player, ui, needs_tick: true, repaint_at: None, presented_once: false, stats: (Instant::now(), 0, 0, (-1, 0)) },
         );
         if start_fullscreen {
             if let Some(w) = self.wins.get_mut(&id) {
@@ -268,7 +283,7 @@ impl App {
                 match target {
                     Some(id) => {
                         let w = self.wins.get_mut(&id).unwrap();
-                        w.player.open(&path);
+                        w.open_path(&path);
                         bring_to_front(&w.window);
                         w.window.request_redraw();
                     }
@@ -356,7 +371,7 @@ impl Win {
                 Err(e) => log::error!("import shader: {e:#}"),
             }
         } else {
-            self.player.open(&path.to_string_lossy());
+            self.open_path(&path.to_string_lossy());
             self.window.focus_window();
         }
         self.window.request_redraw();
@@ -373,10 +388,11 @@ impl Win {
             .add_filter(self.ui.lang.t("files_media"), &media_exts())
             .add_filter("Video", MEDIA_EXTS)
             .add_filter(self.ui.lang.t("files_images"), brp_media::sequence::IMAGE_EXTS)
+            .add_filter(self.ui.lang.t("proj_files"), &[project::EXT])
             .add_filter("*", &["*"])
             .pick_file();
         match pick {
-            Some(path) => self.player.open(&path.to_string_lossy()),
+            Some(path) => self.open_path(&path.to_string_lossy()),
             None if was_playing => self.player.play(),
             None => {}
         }
@@ -484,9 +500,7 @@ impl Win {
                 Action::OcioLoadConfig => {
                     let pick = rfd::FileDialog::new().set_parent(&*self.window).set_title("OpenColorIO config").add_filter("OCIO config", &["ocio"]).pick_file();
                     if let Some(p) = pick {
-                        self.ui.settings.ocio_custom = Some(p.to_string_lossy().into_owned());
-                        self.ui.settings_dirty = true;
-                        self.ui.ocio.set_custom(Some(p));
+                        self.ui.pick_ocio_config(Some(p.to_string_lossy().into_owned()));
                     }
                 }
                 Action::SetLayer(name) => {
@@ -535,8 +549,9 @@ impl Win {
                 Action::ToggleMaximize => self.window.set_maximized(!self.window.is_maximized()),
                 Action::Close => self.close = true,
                 Action::RestartForUpdate => {
-                    update::restart();
+                    update::restart(self.restart_args());
                     self.close = true;
+                    self.close_confirmed = true;
                 }
                 Action::ExportBrowse => {
                     let e = &mut self.ui.export;
@@ -568,6 +583,7 @@ impl Win {
                     }
                 }
                 Action::Reveal(path) => reveal(&path),
+                a @ (Action::OpenPath(_) | Action::OpenProject | Action::SaveProject | Action::SaveProjectAs | Action::ProjectVideo | Action::Prompt(_)) => self.project_action(a),
                 Action::SaveFrame => {
                     // Next to the video: <name>_<frame>.png.
                     let Some(src) = self.player.source.as_ref() else { continue };
@@ -599,6 +615,14 @@ impl Win {
                 log::info!("test drop: window before {:?}", place(&self.window));
                 self.on_drop(std::path::Path::new(&path));
                 log::info!("test drop: window after {:?}", place(&self.window));
+            }
+        }
+        // BRP_TEST_PROJECT=save_secs:path : that long after start, save the project there
+        // (as Save).
+        if let Some((at, path)) = std::env::var("BRP_TEST_PROJECT").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.to_string())))) {
+            if start.elapsed().as_secs_f64() >= at && !self.ui.test_saved {
+                self.ui.test_saved = true;
+                self.save_project_to(path.into());
             }
         }
         // BRP_TEST_FX_BYPASS=off_secs:on_secs : all effects off, then back on (as the
@@ -646,6 +670,14 @@ impl Win {
                 }
                 self.window.request_redraw();
             }
+        }
+        if self.presented_once && self.pending.is_some() {
+            self.open_pending();
+        }
+        self.check_ocio();
+        let unsaved = self.unsaved();
+        if let Some(p) = self.ui.project.as_mut() {
+            p.modified = unsaved;
         }
         self.ui.maximized = self.window.is_maximized();
         let size = self.window.inner_size();
@@ -760,9 +792,10 @@ impl Win {
         // Pick up seeks made by the UI this frame.
         let waiting = self.player.tick() || fx_changed || self.ui.fx_status.iter().any(|(_, s)| *s == brp_render::EffectStatus::Compiling);
 
-        let title = match &self.player.source {
-            Some(s) => format!("{} — BRP Player", s.info.file_name),
-            None => "BRP Player".to_string(),
+        let title = match (&self.player.source, &self.ui.project) {
+            (Some(s), Some(p)) => format!("{}{} · {} — BRP Player", p.name(), if p.modified { "*" } else { "" }, s.info.file_name),
+            (Some(s), None) => format!("{} — BRP Player", s.info.file_name),
+            (None, _) => "BRP Player".to_string(),
         };
         if self.window.title() != title {
             self.window.set_title(&title);
@@ -888,7 +921,7 @@ impl Win {
         }
 
         let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
-        self.needs_tick = waiting || self.player.playing || self.ui.has_pending_click() || delay.is_zero();
+        self.needs_tick = waiting || self.pending.is_some() || self.player.playing || self.ui.has_pending_click() || delay.is_zero();
         self.repaint_at = (delay < Duration::from_secs(3600)).then(|| Instant::now() + delay);
     }
 }
@@ -977,6 +1010,15 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         if let WindowEvent::CloseRequested = event {
+            // A project with changes: asked first.
+            if let Some(w) = self.wins.get_mut(&id) {
+                if !w.close_confirmed && w.unsaved() {
+                    w.close = false;
+                    w.ask_unsaved(session::Then::Close);
+                    bring_to_front(&w.window);
+                    return;
+                }
+            }
             // Its place and choices are kept for next time.
             self.save_settings(id);
             if self.settings_pending.take().is_some() {
@@ -1096,6 +1138,10 @@ impl App {
     fn save_settings(&mut self, id: WindowId) {
         let Some(w) = self.wins.get_mut(&id) else { return };
         w.ui.settings_dirty = false;
+        // Recent projects: this window's when it changed them, else the latest ones.
+        if !std::mem::take(&mut w.ui.recent_changed) {
+            w.ui.settings.recent_projects.clone_from(&self.settings.recent_projects);
+        }
         let mut s = w.ui.settings.clone();
         s.lang = w.ui.lang;
         s.volume = w.player.volume;
@@ -1103,6 +1149,7 @@ impl App {
         s.loop_on = w.player.loop_on;
         s.deint_mode = w.player.deint_mode;
         s.field_rate = w.player.field_rate;
+        session::kept(&mut s, w.ui.base.as_ref());
         // Position and size as a normal window (not maximised, fullscreen or minimised).
         let win = &w.window;
         let normal = win.fullscreen().is_none() && !win.is_maximized() && win.is_minimized() != Some(true);
@@ -1119,7 +1166,8 @@ impl App {
             }
         }
         if s != self.settings {
-            w.ui.settings = s.clone();
+            let custom = w.ui.settings.ocio_custom.take();
+            w.ui.settings = settings::Settings { ocio_custom: custom, ..s.clone() };
             self.settings = s;
             self.settings_pending.get_or_insert_with(Instant::now);
         }
@@ -1152,7 +1200,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     // A player is already running: give it the file and leave (takes a few ms).
-    if !new_window && instance::hand_off(initial_file.as_deref()) {
+    // Not after a restart: that player is the one being replaced.
+    let restore = std::env::args().find_map(|a| a.strip_prefix("--restore=").map(std::path::PathBuf::from));
+    if !new_window && restore.is_none() && instance::hand_off(initial_file.as_deref()) {
         return Ok(());
     }
 
@@ -1165,9 +1215,18 @@ fn main() -> anyhow::Result<()> {
     let el = EventLoop::<UserEvent>::with_user_event().build().inspect_err(|e| logfile::fatal("start_failed", None, &e.to_string()))?;
     let proxy: EventLoopProxy<UserEvent> = el.create_proxy();
     if !new_window {
-        instance::listen(move |msg| {
+        let on_msg = move |msg| {
             let _ = proxy.send_event(UserEvent::Instance(msg));
-        });
+        };
+        if restore.is_some() {
+            // Once the player replaced is gone.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                instance::listen(on_msg);
+            });
+        } else {
+            instance::listen(on_msg);
+        }
     }
     let start_frame = std::env::args().find_map(|a| a.strip_prefix("--frame=").and_then(|v| v.parse().ok()));
     let settings = settings::Settings::load();
@@ -1180,7 +1239,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(mb) = std::env::var("BRP_FX_RAM_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         brp_media::mem::set_fx_cache_budget(mb << 20);
     }
-    let mut app = App { start, gpu_init, initial_file, start_frame, wins: HashMap::new(), focus_order: Vec::new(), popup_owner: HashMap::new(), settings, settings_pending: None };
+    let mut app = App { start, gpu_init, initial_file, start_frame, wins: HashMap::new(), focus_order: Vec::new(), popup_owner: HashMap::new(), settings, settings_pending: None, restore };
     el.run_app(&mut app).inspect_err(|e| logfile::fatal("crashed", None, &e.to_string()))?;
     // Drop the windows (GPU resources, AI threads) before the process exits, while
     // the GPU driver is still loaded.
